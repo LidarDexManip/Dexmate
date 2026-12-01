@@ -20,6 +20,7 @@ dexmate_vega1u_handoff/
 *.zip
 
 # Logs and local captures
+/demo_data/
 *.log
 *.jsonl
 SIM_RUN_LOG.txt

@@ -1,0 +1,6 @@
+# Offline viewer/diagnostics only; MANO fitting and hardware SDKs are not needed.
+numpy>=1.26
+scipy>=1.12
+opencv-python-headless>=4.8
+matplotlib>=3.8
+Pillow>=10.2
