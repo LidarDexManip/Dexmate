@@ -16,6 +16,14 @@ headset: stereo passthrough video + head pose + trackers   (XRoboToolkit recordi
    -> viser world view, retargeting input bundle
 ```
 
+## Glove reference trajectories
+
+For robot-hand retargeting, the recorded glove articulation is the reference.
+Image fitting estimates the wrist placement only: it must not change the local
+21 landmarks or replace the glove fingers with MANO articulation. Native-rate
+recordings stay in `pc/`; fitted, resampled and retargeted outputs stay separate.
+The forearm tracker supplies a motion prior, not a rigid wrist constraint.
+
 ## Requirements
 
 - **PICO 4 Ultra Enterprise with VST camera access.** It must be approved
@@ -404,6 +412,159 @@ camera or offset, rerun `hands` with `--extrinsic camera_from_head`,
 `--camera-axes opencv`, `--intrinsics per-eye|full` or
 `--frame-time predict|first-image`, then `depth` again.
 
+## Recorded-glove reconstruction and review
+
+This is the accepted hand reconstruction path for the pipette recordings. It
+uses SAM3/HaWoR image evidence, the recorded glove skeleton, tracker motion and
+stereo depth. WiLoR and the earlier depth-only/Kalman trials are not dependencies.
+Object tracking and grounding below remain separate stages.
+
+### Inputs and dependencies
+
+Run commands from this repository root. Keep recordings and model assets under
+ignored `demo_data/`; do not commit recordings, checkpoints or licensed assets.
+The numerical tools need NumPy, SciPy, OpenCV and Matplotlib; the Tk viewer also
+needs Pillow and system Tk (`requirements-demo-view.txt`). Offline robot
+conversion additionally needs the Wuji retargeting SDK and MuJoCo from the
+simulation environment. No devices are connected by these scripts.
+
+External prerequisites are an existing Do-As-I-Do checkout (default
+`~/do-as-i-do`, override with `--external`), its `local/sam3-venv` and
+`local/hawor-venv`, downloaded model assets, and the camera adapters
+`local/run_hawor_camera.py` and `local/hawor_video_camera.py`. Those adapters
+came from the reconstruction experiment; they are not supplied by this repo.
+The wrapper checks the expected adapter text, copies it into the output runtime,
+and records hashes. It never edits the external checkout. SAM3 model code is
+loaded from `reconstruction/modules/sam3`; HaWoR assets come from
+`local/hawor_runtime/{_DATA,weights}`. This is an integration with that prepared
+runtime, not a standalone installation of those models.
+
+The surface fitter reads Wuji Studio's separately supplied
+`demo_data/models/wuji-studio/hand-{left,right}.glb`. This skin follows the
+recorded skeleton but is not a measured glove exterior. It is inflated by
+5 mm along outward normals as an approximate allowance for glove thickness.
+
+### How the accepted fit is derived
+
+1. **Synchronize.** Start with the recording's `processed/synced.npz` and
+   `sync_report.json`. `feature_sync` correlates optical flow on visible tracker
+   pucks with projected tracker/head motion. Its lag is subtracted from RGB
+   packet-arrival times; it is not a direct measurement of glove sensor latency.
+   Resampling writes a separate sync file and selects nearest recorded glove
+   samples rather than interpolating joint positions and changing bone lengths.
+2. **Segment and reconstruct in RGB.** `reconstruct_demo_rgb.py prepare` selects
+   demo frames and saves their original frame IDs. Reviewed positive/negative
+   points initialize SAM3 glove/tool masks. Overlapping chunks propagate the
+   identities. HaWoR uses the glove boxes; no fallback hand detector is allowed.
+   `observation_support.npz` distinguishes observed poses from gap filling.
+3. **Fit the wrist.** HaWoR supplies image-space joints, not metric depth or
+   finger articulation. A smooth tracker-relative six-DoF wrist trajectory
+   places the immutable recorded glove skeleton. Robust losses and the
+   observation guard reduce flipped or inconsistent image poses. SAM3 mask
+   evidence remains usable when HaWoR is rejected. Missing visual observations
+   are propagated using tracker motion and the fitted mounting trend.
+4. **Refine using depth.** Fit visible surface correspondences with separate
+   fingertip, shaft and palm budgets (60%, 30%, 10%). Unique depth assignments,
+   visibility/occlusion checks, surface normals, EMF finger reliability and
+   timing/disparity uncertainty reduce unreliable matches. The palm is capped
+   at 10% of active evidence, preventing its area from dominating the fingers.
+   RGB and smooth-motion terms remain active. The depth helper's candidate
+   range is 0.15–1.5 m; the viewer's 0.10 m display limit is separate.
+5. **Review and export arrays.** The numerical review checks proper rotations,
+   exact local-joint preservation, pose consistency, and depth residuals. It
+   writes `reference_trajectory.npz`, metrics and quality flags. A low residual
+   is consistency with the observations, not ground-truth accuracy. Review
+   occlusions, tracker freezes and flagged poses before accepting a trajectory.
+
+### Run the left-pipette pipeline
+
+The batch driver expects one left tracker/glove and an already synchronized
+session, with the nominal PICO camera rotation and calibrated offset/baseline
+used for the pipette takes. It keeps the original sync unchanged. Do not use
+it to silently impose that calibration on an unrelated camera setup.
+
+Create `analysis/do_as_i_do/prompts_input.json` for each session. Its
+`source_frame` is an original frame within the first 800 selected images;
+`active_sides` is `["left"]`. Under `objects`, IDs `"1"`, `"2"`, `"3"` are
+`left_hand_0`, `right_hand_0`, and the tool (e.g. `pipette_0`). Each has
+`name`, image-coordinate `points` (`[[x,y], ...]`), and matching `labels`
+(1 positive, 0 negative). The absent hand has empty points/labels. Review
+these prompts per recording; do not reuse pixel coordinates across takes.
+
+```bash
+S=demo_data/left_pipette_pickup_11
+# Prerequisite: compute SDK finger targets at the original glove cadence.
+.venv/bin/python scripts/retarget_pickup_hands.py "$S"
+# Timing, SAM3, HaWoR, guarded wrist/depth fit, checks, and robot trajectory.
+.venv/bin/python scripts/process_pipette_offline.py "$S" --external ~/do-as-i-do
+```
+
+The driver uses per-stage status/logs in `analysis/offline_status/`, retains
+completed stages, and creates no videos or archives. Its result is marked
+pending visual review. Status files are not a general cache invalidator: use
+a fresh analysis output when changing prompts, inputs or fitting settings.
+The guarded fitter separately rejects incompatible `--resume` runs. After
+code changes, do not remove provenance checks just to resume an old fit.
+
+The fitter can also be called explicitly for one or both hands:
+
+```bash
+.venv/bin/python -m wuji_teleop.demo.wrist_multisensor \
+  --session "$S" --source "$S/analysis/do_as_i_do" \
+  --sync "$S/analysis/feature_sync/synced.npz" \
+  --output "$S/analysis/glove_fusion" --sides left \
+  --observation-guard --emf-confidence
+.venv/bin/python -m wuji_teleop.demo.wrist_multisensor_review "$S/analysis/glove_fusion"
+# Add --no-render for arrays/metrics only, or --preview-only for still images.
+```
+
+The default review is a single fitted-glove overlay (`glove_overlay.mp4`),
+plus a contact sheet and numerical reports. Video needs `ffmpeg` on PATH or
+`imageio-ffmpeg`. No previous take's results are needed for rendering.
+
+### Inspect tracker, wrist, glove and depth together
+
+```bash
+scripts/view_demo_layers.sh "$S/analysis/glove_fusion" --model fusion --compact
+# Faithful raw skeleton with an illustrative capsule surface, before fitting:
+.venv/bin/python -m wuji_teleop.demo.glove_model "$S"
+scripts/view_demo_layers.sh "$S" --model glove_raw --compact
+```
+
+Keys 1–6 toggle tracker, wrist, orientation, depth, skeleton and surface;
+Space plays, arrows step, and L/R hide a hand. `--frame N` selects an original
+frame ID. Model arrays align by frame ID, including partial clips and absent
+hands. `--compact` hides the diagnostics dock; omit it for wrist-offset plots
+and non-destructive anchor previews. The preview reference is the median saved
+fit, not ground truth. `DEMO_PYTHON` overrides the viewer's Python environment.
+Depth is gray within `--near 0.10 --far 1.0` metres. Dark blue means missing,
+invalid or outside that display range. Hover to inspect the underlying value;
+changing the display range does not recompute depth or change the fitted pose.
+
+### Offline robot trajectories
+
+`retarget_pickup_hands.py` computes SDK targets from native-rate glove samples.
+`build_pickup_hand_trajectory.py` interpolates those targets to the selected
+fit's capture times, and maps its wrist to the robot palm basis. Invalid or
+unsupported intervals remain flagged. The optional curl augmentation changes
+only flexion joints, clamps them to model limits, and retains the unaugmented
+angles. Live teleoperation defaults are unchanged.
+
+```bash
+.venv/bin/python scripts/build_pickup_hand_trajectory.py "$S" \
+  --curl-scale 1.3 --thumb-curl-scale 1.5
+```
+
+The left-pipette batch uses those 1.3/1.5 scales. Outputs are per-take NPZ/CSV,
+configuration/provenance JSON and a field-description README under
+`processed/robot_hand/curl_1p3_thumb_1p5/`. NPZ retains original RGB, EMF,
+pose-review, tracker-repair and manual-review flags where present. `valid`
+means numerical availability, not verified alignment or safe execution.
+Transforms use `T_A_B` to map B-local column vectors into A; lengths are metres,
+angles radians, and quaternions xyzw. World coordinates belong to the recording;
+the anatomical palm mapping is not robot-base or physical flange calibration.
+These are reference targets, not measured robot states or arm IK solutions.
+
 ## How each part works
 
 - **Clock.** The headset's trackers (its own UTC) are matched to the same
@@ -455,8 +616,9 @@ camera or offset, rerun `hands` with `--extrinsic camera_from_head`,
 ## Limits
 
 - **Testing so far.** The pipeline has passed a synthetic end-to-end session
-  (`tests/test_demo_pipeline.py`) but no real recording yet. The headset camera
-  conventions above are assumptions until checked.
+  (`tests/test_demo_pipeline.py`). The recorded-glove reconstruction above has
+  also been used on real pipette takes; that does not validate the separate
+  object tracking/grounding stages or replace per-recording camera checks.
 - **Object depth.** Stereo depth on thin or shiny objects is weak, and an object
   hidden by the hand is carried by the hand, not measured. A hold with a single
   contact region constrains the object only along the contact normal.

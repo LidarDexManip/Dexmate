@@ -7,6 +7,40 @@ import numpy as np
 from .sources import SourceSnapshot, validate_keypoints
 
 FINGERS = ("thumb", "index", "middle", "ring", "pinky")
+# Firmware order: thumb MCP/IP only; other fingers MCP flexion/PIP/DIP.
+# Both thumb CMC joints and every finger's MCP abduction stay unchanged.
+CURL_JOINT_INDICES = (2, 3, 4, 6, 7, 8, 10, 11, 12, 14, 15, 16, 18, 19)
+
+
+def augment_finger_curl(angles, scale=1.0, *, thumb_scale=None, lower=None, upper=None):
+    """Scale signed curl angles about zero in (...,20) firmware-order targets.
+
+    This opt-in offline augmentation is not applied by WujiRetargeter.step.
+    thumb_scale overrides the multiplier for thumb MCP/IP, from original angles.
+    Optional joint bounds clamp only the modified dimensions. NaNs remain NaN.
+    """
+    if not math.isfinite(scale) or scale < 0:
+        raise ValueError("Curl scale must be finite and nonnegative")
+    thumb_scale = scale if thumb_scale is None else thumb_scale
+    if not math.isfinite(thumb_scale) or thumb_scale < 0:
+        raise ValueError("Thumb curl scale must be finite and nonnegative")
+    result = np.array(angles, dtype=np.float64, copy=True)
+    if result.ndim < 1 or result.shape[-1] != 20:
+        raise ValueError("Expected (..., 20) firmware-order joint angles")
+    indices = list(CURL_JOINT_INDICES)
+    multipliers = np.full(20, scale, dtype=np.float64)
+    multipliers[2:4] = thumb_scale
+    result[..., indices] *= multipliers[indices]
+    if (lower is None) != (upper is None):
+        raise ValueError("Supply both lower and upper joint bounds")
+    if lower is not None:
+        lower, upper = np.asarray(lower), np.asarray(upper)
+        if lower.shape != (20,) or upper.shape != (20,) or np.any(lower > upper):
+            raise ValueError("Expected ordered joint bounds of shape (20,)")
+        result[..., indices] = np.clip(result[..., indices], lower[indices], upper[indices])
+    return result
+
+
 # Glove finger -> the neighbour it copies while its own sensor reads low
 # confidence. The right glove's ring sensor failed on 2026-11-06 (no reading in
 # about half its frames, the rest near the palm): the skeleton curled the ring
