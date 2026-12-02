@@ -17,8 +17,21 @@ import shutil
 from pathlib import Path
 import subprocess
 import sys
+from contextlib import contextmanager
 import numpy as np
 import cv2
+
+
+@contextmanager
+def gpu_slot():
+    """Serialize offline inference across batch runners on this machine."""
+    import fcntl
+    with open('/tmp/dexmate-demo-reconstruction-gpu.lock','a') as lock:
+        print('Waiting for reconstruction GPU slot',flush=True)
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        print('Acquired reconstruction GPU slot',flush=True)
+        try:yield
+        finally:fcntl.flock(lock,fcntl.LOCK_UN)
 
 
 def prepare(session, output, end_frame=None):
@@ -317,8 +330,10 @@ def main():
         path=cache/name.lower();path.mkdir(exist_ok=True);os.environ[name]=str(path)
     os.environ['TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD']='1';os.environ['HF_HUB_OFFLINE']='1';os.environ['TRANSFORMERS_OFFLINE']='1'
     if a.stage=='prepare':prepare(a.session,a.output,a.end_frame)
-    elif a.stage=='segment':segment(a.output,a.external,a.prompts,resume=a.resume)
-    elif a.stage=='hawor':reconstruct(a.output,a.external)
+    elif a.stage=='segment':
+        with gpu_slot():segment(a.output,a.external,a.prompts,resume=a.resume)
+    elif a.stage=='hawor':
+        with gpu_slot():reconstruct(a.output,a.external)
     else:support(a.output)
 
 
