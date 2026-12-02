@@ -565,6 +565,59 @@ angles radians, and quaternions xyzw. World coordinates belong to the recording;
 the anatomical palm mapping is not robot-base or physical flange calibration.
 These are reference targets, not measured robot states or arm IK solutions.
 
+### Initial mapping before image reconstruction
+
+For a new recording that already contains `pc/` and stereo RGB/disparity,
+`scripts/map_raw_demo.py SESSION...` produces a separately labelled initial
+robot mapping before expensive image inference. It estimates camera timing
+from head motion, calibrates each wrist from that take's tracker and palm IMU,
+and samples the original glove landmarks by nearest timestamp. It does not
+reuse another take's wrist mounting or claim image/depth wrist alignment.
+All initial wrist frames carry a pose-review flag; `measurement_valid` and
+`rgb_supported` remain false. The original recording is preserved.
+
+```bash
+.venv/bin/python scripts/map_raw_demo.py demo_data/cap_twist_1
+# Explicit per-hand conversion is also available; default remains left.
+.venv/bin/python scripts/build_pickup_hand_trajectory.py demo_data/cap_twist_1 \
+  --side right --curl-scale 1.3 --thumb-curl-scale 1.5
+```
+
+Bimanual takes have separate `left_trajectory.*` and `right_trajectory.*`
+with matching frame rows; the original left-hand filenames and reader remain
+compatible. `scripts/package_initial_rgbd.py --work WORKDIR` stages the new
+recordings from a pinned Hugging Face inventory, checks source hashes, per-hand
+joint/transform invariants and RGB-D alignment, and labels unrefined wrists in
+the dataset card, per-take quality reports and flags. It does not upload by
+itself. The release work directory contains the original remote metadata,
+checksums, validation report and upload inventory; raw `pc/` logs and inference
+intermediates are excluded from the published package.
+
+SAM3 prompt configurations may additionally register object ID 4 (e.g. a
+removable cap) independently of object ID 3 (tube). Empty absent-hand prompts
+are skipped. Object identity and masks remain distinct through propagation.
+`wuji_teleop.demo.object_rgbd` reconstructs only the visible segmented stereo
+surface. Its centroid observations are **not** rigid object poses, and it
+explicitly leaves pose/rotation validity false. This is useful when a full
+shape model is unavailable, especially with transparent or symmetric objects;
+it must not be substituted for validated object tracking.
+
+For a supplied metric pipette mesh, `scripts/track_segmented_object.py` fits
+segmented stereo points and uses the fitted hand's wrist motion to predict
+through occlusion. It saves `object_pose.npz`, a report and an RGB overlay.
+Large depth corrections are rejected. `depth_fit_valid` means geometric
+support only: axial roll is not independently observed, `confidence` remains
+zero, and every frame requires review. This experimental fit does not replace
+the previously published object trajectories.
+
+```bash
+.venv/bin/python scripts/track_segmented_object.py "$S" \
+  --source "$S/analysis/do_as_i_do" \
+  --sync "$S/analysis/feature_sync/synced.npz" \
+  --reference "$S/analysis/glove_fusion/reference_trajectory.npz" \
+  --mesh /path/to/metric_pipette.ply --output "$S/analysis/pipette_mesh_fit"
+```
+
 ## How each part works
 
 - **Clock.** The headset's trackers (its own UTC) are matched to the same

@@ -115,7 +115,7 @@ def segment(output, external, prompts_file, chunk_size=800, overlap=80, resume=F
     signature=hashlib.sha256(json.dumps(dict(config=config,manifest=manifest,chunk_size=chunk_size,
         overlap=overlap,frame_map=(output/'frame_map.csv').read_text()),sort_keys=True).encode()).hexdigest()
     progress_path=output/'sam3_progress.json';score_path=output/'hawor_sam3_boxes/sam3_scores.npz'
-    scores=np.zeros((3,n));chunk_report=[]
+    scores=np.zeros((max(prompts),n));chunk_report=[]
     if progress_path.exists():
         if not resume:raise ValueError('SAM3 progress exists; use --resume or a new output directory')
         saved=json.loads(progress_path.read_text())
@@ -164,6 +164,8 @@ def segment(output, external, prompts_file, chunk_size=800, overlap=80, resume=F
             print(f'SAM3 chunk {start}:{end}; prompt {anchor}',flush=True)
             sid=predictor.handle_request(dict(type='start_session',resource_path=str(folder)))['session_id']
             for oid,p in current.items():
+                if not p['points']:
+                    continue
                 predictor.handle_request(dict(type='add_prompt',session_id=sid,frame_index=anchor-start,
                     points=torch.tensor(p['points'],dtype=torch.float32)/torch.tensor([640,480]),
                     point_labels=torch.tensor(p['labels'],dtype=torch.int32),obj_id=oid))
