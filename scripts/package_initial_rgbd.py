@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stage an additive RGB-D/robot release with explicit unrefined-wrist status."""
 from pathlib import Path
-import argparse,csv,hashlib,importlib.util,json,shutil,sys
+import argparse,csv,hashlib,importlib.util,json,re,shutil,sys
 import cv2
 import numpy as np
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT))
@@ -98,6 +98,24 @@ def stage_take(session,out,revision):
         wrist_status='calibration_based_not_image_refined')
 
 
+def initial_mapping_card(card, manifest):
+    """Keep one current overview when publishing several additive batches."""
+    card=card.replace('The dataset contains **21 left-hand pipette demonstrations (10,618 frames)**:', 'The original visually refined release contains **21 left-hand pipette demonstrations (10,618 frames)**:')
+    phrase='For the original 21 takes, '
+    while phrase+phrase in card:card=card.replace(phrase+phrase,phrase)
+    if phrase+'Wuji SDK skeleton samples provide local glove articulation' not in card:
+        card=card.replace('Wuji SDK skeleton samples provide local glove articulation',phrase+'Wuji SDK skeleton samples provide local glove articulation')
+    card=re.sub(r'## (?:December 1: initial robot mappings|Initial robot mappings)\n.*?(?=## Contents and loading)', '', card, flags=re.S)
+    initial=[x for x in manifest['takes'] if x.get('wrist_status')=='calibration_based_not_image_refined']
+    frames=sum(x['frames'] for x in initial)
+    section=f'## Initial robot mappings\n\nAdded **{len(initial)} recordings / {frames:,} frames**, for **{len(manifest["takes"])} recordings / {manifest["total_frames"]:,} frames** in the root trajectory index. These additions have calibration-based wrist poses and have **not** undergone visual hand/object reconstruction. Every new frame is flagged for wrist review. Existing takes and object-pose results are preserved.\n\n'
+    section+='| Recording | Hands | Frames |\n|---|---|---|\n'
+    for x in initial:section+=f'| [{x["session"]}]({x["session"]}) | {", ".join(x["sides"])} | {x["frames"]} |\n'
+    section+='\nThe new takes use per-take head-motion camera synchronization and tracker/palm-IMU wrist calibration. SDK finger mapping and curl scales remain the same. `left_trajectory.*` retains the existing reader schema; cap-twist takes additionally provide `right_trajectory.*` with right-hand joint names, the same 20-joint ordering and identical RGB-D row indexing. Inspect `quality_review.json` and `quality_flags.npz`. Only robot trajectories, aligned RGB/disparity/depth, calibration and provenance are published here; raw recordings remain under `tmp/`.\n\n'
+    assert card.count('## Contents and loading')==1
+    return card.replace('## Contents and loading',section+'## Contents and loading')
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--work',type=Path,required=True);args=p.parse_args();work=args.work.resolve();out=work/'upload';out.mkdir(exist_ok=True)
     inv=json.loads((work/'remote_tmp.json').read_text());names=sorted({x['path'].split('/')[1] for x in inv['files'] if x['size'] is not None})
@@ -117,13 +135,7 @@ def main():
     manifest['updates']=previous.get('updates',[])+[dict(date='2026-12-01',added_sessions=names,added_frames=added,
         method='Initial per-take tracker/palm-IMU wrist calibration + original Wuji SDK retargeting. Visual hand/object reconstruction is separate.',source_revision=inv['revision'])]
     write(out/'manifest.json',manifest)
-    card=(work/'remote_README.md').read_text().replace('The dataset contains **21 left-hand pipette demonstrations (10,618 frames)**:', 'The original visually refined release contains **21 left-hand pipette demonstrations (10,618 frames)**:')
-    card=card.replace('Wuji SDK skeleton samples provide local glove articulation', 'For the original 21 takes, Wuji SDK skeleton samples provide local glove articulation')
-    section=f'## December 1: initial robot mappings\n\nAdded **{len(results)} recordings / {added:,} frames**, for **{len(manifest["takes"])} recordings / {total:,} frames** in the root trajectory index. These additions have calibration-based wrist poses and have **not** undergone visual hand/object reconstruction. Every new frame is flagged for wrist review. Existing takes and object-pose results are preserved.\n\n'
-    section+='| Recording | Hands | Frames |\n|---|---|---|\n'
-    for x in results:section+=f'| [{x["session"]}]({x["session"]}) | {", ".join(x["sides"])} | {x["frames"]} |\n'
-    section+='\nThe new takes use per-take head-motion camera synchronization and tracker/palm-IMU wrist calibration. SDK finger mapping and curl scales remain the same. `left_trajectory.*` retains the existing reader schema; cap-twist takes additionally provide `right_trajectory.*` with right-hand joint names, the same 20-joint ordering and identical RGB-D row indexing. Inspect `quality_review.json` and `quality_flags.npz`. Only robot trajectories, aligned RGB/disparity/depth, calibration and provenance are published here; raw recordings remain under `tmp/`.\n\n'
-    card=card.replace('## Contents and loading',section+'## Contents and loading');(out/'README.md').write_text(card)
+    (out/'README.md').write_text(initial_mapping_card((work/'remote_README.md').read_text(),manifest))
     checks={line.split('  ',1)[1]:line.split('  ',1)[0] for line in (work/'remote_checksums.sha256').read_text().splitlines() if line.strip()}
     inventory=[]
     for path in sorted(out.rglob('*')):

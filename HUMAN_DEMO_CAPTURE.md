@@ -595,7 +595,9 @@ intermediates are excluded from the published package.
 
 SAM3 prompt configurations may additionally register object ID 4 (e.g. a
 removable cap) independently of object ID 3 (tube). Empty absent-hand prompts
-are skipped. Object identity and masks remain distinct through propagation.
+are skipped. With more than two prompted objects, tracker history stays in CPU
+memory to fit long chunks on a 16-GB GPU. Prompt removable parts after they
+separate when possible; masks still need review during occlusion.
 `wuji_teleop.demo.object_rgbd` reconstructs only the visible segmented stereo
 surface. Its centroid observations are **not** rigid object poses, and it
 explicitly leaves pose/rotation validity false. This is useful when a full
@@ -603,8 +605,10 @@ shape model is unavailable, especially with transparent or symmetric objects;
 it must not be substituted for validated object tracking.
 
 For a supplied metric pipette mesh, `scripts/track_segmented_object.py` fits
-segmented stereo points and uses the fitted hand's wrist motion to predict
-through occlusion. It saves `object_pose.npz`, a report and an RGB overlay.
+segmented stereo points together with the visible mask silhouette. This
+constrains axial sliding that partial cylindrical depth cannot resolve. The
+fitted hand's wrist motion predicts only when stereo support is sparse. It
+saves `object_pose.npz`, a report and an RGB overlay.
 Large depth corrections are rejected. `depth_fit_valid` means geometric
 support only: axial roll is not independently observed, `confidence` remains
 zero, and every frame requires review. This experimental fit does not replace

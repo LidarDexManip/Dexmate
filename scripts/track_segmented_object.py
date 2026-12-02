@@ -7,7 +7,9 @@ import cv2
 import numpy as np
 import trimesh
 from scipy.spatial.transform import Rotation
-from wuji_teleop.demo.object_track import ObjectModel,icp
+from scipy.optimize import least_squares
+from scipy.ndimage import map_coordinates
+from wuji_teleop.demo.object_track import ObjectModel,icp,FitResult
 from wuji_teleop.demo.object_rgbd import surface_mesh
 from wuji_teleop.demo.stream_sync import load_frame
 from wuji_teleop.demo.mano_fit import draw_mesh
@@ -16,18 +18,57 @@ from scripts.retarget_pickup_hands import digest
 import subprocess
 
 
+def mask_constrained_fit(model, scene, initial, mask, depth, K):
+    """Penalize visible model surfaces outside the tool mask, including axial drift.
+
+    Foreground depth may hide model surfaces. The supplied mesh is rigid; no
+    shape or scale is fitted. Correspondences/visibility are refreshed outside
+    each small pose solve to keep the residual smooth within that solve.
+    """
+    pose=initial.copy();outside=cv2.distanceTransform((mask==0).astype(np.uint8),cv2.DIST_L2,5).astype(float)
+    scene=scene[::max(1,len(scene)//1200)];h,w=mask.shape
+    for _ in range(3):
+        local=(scene-pose[:3,3])@pose[:3,:3];dist,idx=model.tree.query(local)
+        keep=dist<.035
+        if keep.sum()<15:break
+        q=model.points[idx[keep]];normal=model.normals[idx[keep]];observed=scene[keep]
+        view=-pose[:3,3]@pose[:3,:3]
+        front=np.einsum('ij,ij->i',model.normals,view-model.points)>0
+        samples=model.points[front][::2];camera=samples@pose[:3,:3].T+pose[:3,3]
+        uv=camera[:,:2]/np.maximum(camera[:,2:],.01)*[K[0,0],K[1,1]]+[K[0,2],K[1,2]]
+        inside=(camera[:,2]>.1)&(uv[:,0]>=0)&(uv[:,0]<w-1)&(uv[:,1]>=0)&(uv[:,1]<h-1)
+        z=map_coordinates(np.nan_to_num(depth,nan=0.),[uv[:,1],uv[:,0]],order=1,mode='constant',cval=0.)
+        visible=inside&((z<=0)|(z>camera[:,2]-.012));samples=samples[visible]
+        base=pose.copy()
+        def residual(x):
+            R=Rotation.from_rotvec(x[3:]).as_matrix()@base[:3,:3];t=base[:3,3]+x[:3]
+            plane=np.einsum('ij,ij->i',q@R.T+t-observed,normal@R.T)/np.sqrt(len(q))
+            cam=samples@R.T+t
+            uv=cam[:,:2]/np.maximum(cam[:,2:],.01)*[K[0,0],K[1,1]]+[K[0,2],K[1,2]]
+            silhouette=map_coordinates(outside,[uv[:,1],uv[:,0]],order=1,mode='nearest')*cam[:,2]/K[0,0]
+            silhouette*=2./np.sqrt(max(1,len(samples)))
+            # Weak frame-local regularization resolves poorly observed directions.
+            prior=np.r_[x[:3]/.04,x[3:]/.5]*.002
+            return np.r_[plane,silhouette,prior]
+        fit=least_squares(residual,np.zeros(6),bounds=(np.r_[[-.04]*3,[-.5]*3],np.r_[[.04]*3,[.5]*3]),max_nfev=18,diff_step=1e-4)
+        pose[:3,:3]=Rotation.from_rotvec(fit.x[3:]).as_matrix()@base[:3,:3];pose[:3,3]=base[:3,3]+fit.x[:3]
+    local=(scene-pose[:3,3])@pose[:3,:3];dist,idx=model.tree.query(local);ok=dist<.012
+    error=np.einsum('ij,ij->i',local[ok]-model.points[idx[ok]],model.normals[idx[ok]])
+    return FitResult(pose,int(ok.sum()),float(np.sqrt(np.mean(error**2))) if len(error) else np.inf,0)
+
+
 def run(session,source,sync_path,mesh_path,output,object_name='pipette_0',reference=None):
     output.mkdir(exist_ok=True,parents=True);z=dict(np.load(sync_path));mesh=trimesh.load(mesh_path,force='mesh',process=False)
     if not .02<float(np.max(mesh.extents))<.5:raise ValueError('Mesh must be supplied in metres')
     model=ObjectModel(mesh,samples=2500);ref=dict(np.load(reference)) if reference else {}
     with (source/'frame_map.csv').open() as f:frames=np.array([int(r['source_frame']) for r in csv.DictReader(f)])
     ix=np.searchsorted(z['frame'],frames);np.testing.assert_array_equal(z['frame'][ix],frames);C=z['T_world_camera'][ix];K=z['K'];n=len(frames)
-    clouds=[];masks=[]
+    clouds=[];masks=[];depths=[]
     for i,f in enumerate(frames):
         m=cv2.imread(str(source/'video_segmentation/masks'/f'frame_{i:06d}_masks'/f'{object_name}.png'),0)
         if m is None:raise ValueError(f'Missing mask frame {f}')
         _,_,d=load_frame(session,int(f),z);p,_,_=surface_mesh(d,cv2.erode(m,np.ones((3,3),np.uint8)),K,stride=2)
-        clouds.append(p);masks.append(m)
+        clouds.append(p);masks.append(m);depths.append(d)
     candidates=[i for i in range(min(60,n)) if len(clouds[i])>=40]
     if not candidates:raise ValueError('No supported initial object surface in the first 60 frames')
     start=max(candidates,key=lambda i:len(clouds[i]));p=clouds[start];center=np.median(p,axis=0)
@@ -42,19 +83,22 @@ def run(session,source,sync_path,mesh_path,output,object_name='pipette_0',refere
             dist,_=model.tree.query((p-fit.pose[:3,3])@fit.pose[:3,:3]);cost=float(np.median(dist))
             if best is None or cost<best[0]:best=(cost,fit.pose)
     pose=np.full((n,4,4),np.nan);valid=np.zeros(n,bool);rms=np.full(n,np.nan);support=np.zeros(n);carried=np.full(n,'',dtype='U5')
-    initial=C[start]@best[1];hands={s:ref[f'T_world_wrist_{s}'] for s in ('left','right') if f'T_world_wrist_{s}' in ref}
+    first_fit=mask_constrained_fit(model,clouds[start],best[1],masks[start],depths[start],K)
+    initial=C[start]@first_fit.pose;hands={s:ref[f'T_world_wrist_{s}'] for s in ('left','right') if f'T_world_wrist_{s}' in ref}
     if hands:np.testing.assert_array_equal(ref['frame'],frames)
     def pass_frames(indices):
         previous=None;current=initial.copy()
         for i in indices:
             pred=current.copy()
-            if previous is not None:
+            # Reliable visible geometry tracks motion directly. Wrist propagation
+            # is a fallback only when the object has almost no stereo support.
+            if previous is not None and len(clouds[i])<40:
                 close=[(np.linalg.norm(W[previous,:3,3]-current[:3,3]),s) for s,W in hands.items() if np.isfinite(W[[i,previous]]).all()]
                 if close and min(close)[0]<.18:
                     _,s=min(close);pred=hands[s][i]@np.linalg.inv(hands[s][previous])@current;carried[i]=s
             camera_pose=np.linalg.inv(C[i])@pred;p=clouds[i]
             if len(p)>=20:
-                fit=icp(model,p,camera_pose,iterations=20,max_distance=(.035,.012))
+                fit=mask_constrained_fit(model,p,camera_pose,masks[i],depths[i],K)
                 dist,_=model.tree.query((p-fit.pose[:3,3])@fit.pose[:3,:3]);fraction=float(np.mean(dist<.012))
                 shift=np.linalg.norm(fit.pose[:3,3]-camera_pose[:3,3]);angle=Rotation.from_matrix(fit.pose[:3,:3]@camera_pose[:3,:3].T).magnitude()
                 # Reject large frame-to-frame corrections; unsupported intervals
@@ -70,7 +114,7 @@ def run(session,source,sync_path,mesh_path,output,object_name='pipette_0',refere
         rotation_observed=np.zeros(n,bool),review_required=np.ones(n,bool))
     report=dict(object=object_name,frames=n,mesh=str(mesh_path),mesh_sha256=digest(mesh_path),mesh_extents_m=mesh.extents.tolist(),
         init_frame=int(frames[start]),depth_supported_frames=int(valid.sum()),median_supported_depth_rms_mm=float(np.median(rms[valid])*1000) if valid.any() else None,
-        method='Known metric mesh; segmented stereo point-to-plane ICP; fitted hand wrist motion predicts through occlusion; large corrections rejected.',
+        method='Known metric mesh; segmented stereo point-to-plane and visible silhouette alignment; fitted hand motion predicts only with sparse depth; large corrections rejected.',
         quality='Experimental geometric fit. Depth acceptance is not full-pose confidence. Axial roll has not been independently validated; confidence stays zero and all frames require review.',
         units='metres, recording world; T_A_B maps B-local column vectors to A')
     (output/'report.json').write_text(json.dumps(report,indent=2)+'\n')

@@ -107,6 +107,19 @@ def segment(output, external, prompts_file, chunk_size=800, overlap=80, resume=F
     config=json.loads(prompts_file.read_text());first_prompt=config['source_frame']-manifest['source_first_frame']
     if not 0<=first_prompt<min(chunk_size,n):raise ValueError('Initial prompt must be in first chunk')
     prompts={int(k):v for k,v in config['objects'].items()}
+    # Four identities (two gloves, tube and cap) retain more tracker memory
+    # than fits comfortably on a 16-GB GPU for an 800-frame chunk. Use the
+    # upstream CPU-state option; computation and prompt identities are unchanged.
+    offload_state = sum(1 in p['labels'] for p in prompts.values()) > 2
+    if offload_state:
+        from sam3.model.sam3_tracking_predictor import Sam3TrackerPredictor
+        tracker_init = Sam3TrackerPredictor.init_state
+        @functools.wraps(tracker_init)
+        def cpu_tracker_state(self, *args, **kwargs):
+            kwargs['offload_state_to_cpu'] = True
+            return tracker_init(self, *args, **kwargs)
+        Sam3TrackerPredictor.init_state = cpu_tracker_state
+        print('SAM3: keeping multi-object tracker history in CPU memory', flush=True)
     active=config.get('active_sides',['left','right'])
     if not active or not set(active)<={'left','right'}:raise ValueError('Invalid active_sides')
     required=[1 if side=='left' else 2 for side in active]
@@ -199,7 +212,7 @@ def segment(output, external, prompts_file, chunk_size=800, overlap=80, resume=F
     path=seq/f'tracks_0_{n}';path.mkdir(exist_ok=True)
     np.save(path/'model_tracks.npy',tracks);np.save(path/'model_boxes.npy',np.empty(0,dtype=object))
     np.savez_compressed(seq/'sam3_scores.npz',scores=scores)
-    report=dict(source='SAM3 prompted RGB masks; no glove pose telemetry',counts={s:len(tracks[j]) for j,s in enumerate(['left','right'])},frame_count=n,chunks=chunk_report)
+    report=dict(source='SAM3 prompted RGB masks; no glove pose telemetry',counts={s:len(tracks[j]) for j,s in enumerate(['left','right'])},frame_count=n,chunks=chunk_report,tracker_state_offloaded_to_cpu=offload_state)
     (seq/'box_source.json').write_text(json.dumps(report,indent=2)+'\n');print(json.dumps(report['counts']),flush=True)
 
 

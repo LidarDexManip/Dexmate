@@ -46,11 +46,12 @@ def run(session,source,sync_path,output):
     ix=np.searchsorted(z['frame'],frames);np.testing.assert_array_equal(z['frame'][ix],frames)
     camera=z['T_world_camera'][ix];times=z['t_capture'][ix];K=z['K'];n=len(frames)
     config=json.loads((source/'prompts_input.json').read_text())
+    prompt_frame=int(config['source_frame'])
     objects=[p['name'] for p in config['objects'].values() if 'hand' not in p['name']]
     reports={};contact=[]
     for name in objects:
         center=np.full((n,3),np.nan);center_world=center.copy();extent=center.copy();pixels=np.zeros(n,int);count=np.zeros(n,int)
-        valid=np.zeros(n,bool);best=None;best_score=-1;previews={}
+        valid=np.zeros(n,bool);best=None;best_score=(-1,-1);previews={}
         samples=set(np.linspace(0,n-1,8,dtype=int));out=output/name;out.mkdir(exist_ok=True)
         for i,frame in enumerate(frames):
             mask=cv2.imread(str(source/'video_segmentation/masks'/f'frame_{i:06d}_masks'/f'{name}.png'),0)
@@ -65,10 +66,11 @@ def run(session,source,sync_path,output):
                 center[i]=np.median(clean,axis=0);extent[i]=np.ptp(clean,axis=0)
                 center_world[i]=camera[i,:3,:3]@center[i]+camera[i,:3,3]
                 valid[i]=np.isfinite(center_world[i]).all()
-                # Broad support favors clearly visible keyframes; background
-                # leakage and transparent depth still need explicit review.
-                score=len(faces)
-                if score>best_score:
+                # Prefer the image-reviewed prompt neighborhood. Taking the
+                # largest mask over the whole clip can select a confused rack
+                # or background after an object disappears behind a glove.
+                score=(int(abs(int(frame)-prompt_frame)<=15),len(faces))
+                if score[0] and score>best_score:
                     best_score=score;best=(i,points.copy(),faces.copy(),uv.copy(),rgb.copy())
             if i in samples:
                 overlay=rgb.copy();overlay[mask>0]=(overlay[mask>0]*.45+np.array([40,170,240])*.55).astype(np.uint8)
@@ -89,6 +91,8 @@ def run(session,source,sync_path,output):
         else:write_info=dict(source_frame=None,vertices=0,triangles=0)
         report=dict(object=name,frames=n,depth_available_frames=int(valid.sum()),reference=write_info,
             method='SAM3 object mask -> original metric stereo -> neighboring-pixel triangulation with depth discontinuity rejection',
+            reference_selection='Best depth support within 15 source frames of the reviewed prompt; no mesh if that neighborhood has no supported depth.',
+            reviewed_prompt_source_frame=prompt_frame,
             units='metres',geometry='Observed camera-facing surface only; no hidden-surface completion or metric shape prior.',
             trajectory='Visible surface centroid, not object origin. It moves with visibility/occlusion and must not be treated as a validated object pose.',
             limitations='Stereo may see background through transparent tubing. Cap axial twist is not observable from symmetric geometry. All object observations require review.',
