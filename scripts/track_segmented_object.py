@@ -57,6 +57,37 @@ def mask_constrained_fit(model, scene, initial, mask, depth, K):
     return FitResult(pose,int(ok.sum()),float(np.sqrt(np.mean(error**2))) if len(error) else np.inf,0)
 
 
+def silhouette_error(model, pose, mask, depth, K):
+    outside=cv2.distanceTransform((mask==0).astype(np.uint8),cv2.DIST_L2,5)
+    view=-pose[:3,3]@pose[:3,:3]
+    front=np.einsum('ij,ij->i',model.normals,view-model.points)>0
+    camera=model.points[front]@pose[:3,:3].T+pose[:3,3]
+    uv=camera[:,:2]/np.maximum(camera[:,2:],.01)*[K[0,0],K[1,1]]+[K[0,2],K[1,2]]
+    h,w=mask.shape;inside=(camera[:,2]>.1)&(uv[:,0]>=0)&(uv[:,0]<w-1)&(uv[:,1]>=0)&(uv[:,1]<h-1)
+    z=map_coordinates(np.nan_to_num(depth,nan=0.),[uv[:,1],uv[:,0]],order=1,mode='constant',cval=0.)
+    visible=inside&((z<=0)|(z>camera[:,2]-.012))
+    if visible.sum()<10:return np.inf
+    error=map_coordinates(outside,[uv[visible,1],uv[visible,0]],order=1,mode='nearest')*camera[visible,2]/K[0,0]
+    return float(np.minimum(error,.03).mean())
+
+
+def initialize_pose(model, scene, mask, depth, K):
+    """Reacquire from image/depth support when a previous pose is stale."""
+    center=np.median(scene,axis=0);_,_,V=np.linalg.svd(scene-center,full_matrices=False);axis=V[0];candidates=[]
+    def score(T):
+        distance,_=model.tree.query((scene-T[:3,3])@T[:3,:3])
+        return float(np.median(distance))+2*silhouette_error(model,T,mask,depth,K)
+    for sign in [-1,1]:
+        ez=axis*sign;ex=np.cross([0,0,1.],ez)
+        if np.linalg.norm(ex)<1e-5:ex=np.cross([0,1.,0],ez)
+        ex/=np.linalg.norm(ex);base=np.column_stack((ex,np.cross(ez,ex),ez))
+        for roll in np.linspace(0,2*np.pi,12,endpoint=False):
+            T=np.eye(4);T[:3,:3]=base@Rotation.from_rotvec([0,0,roll]).as_matrix();T[:3,3]=center-T[:3,:3]@model.center
+            fit=icp(model,scene,T,iterations=30,max_distance=(.07,.015));candidates.append((score(fit.pose),fit.pose))
+    fitted=[mask_constrained_fit(model,scene,T,mask,depth,K) for _,T in sorted(candidates,key=lambda c:c[0])[:3]]
+    return min(fitted,key=lambda f:score(f.pose))
+
+
 def run(session,source,sync_path,mesh_path,output,object_name='pipette_0',reference=None):
     output.mkdir(exist_ok=True,parents=True);z=dict(np.load(sync_path));mesh=trimesh.load(mesh_path,force='mesh',process=False)
     if not .02<float(np.max(mesh.extents))<.5:raise ValueError('Mesh must be supplied in metres')
@@ -71,23 +102,14 @@ def run(session,source,sync_path,mesh_path,output,object_name='pipette_0',refere
         clouds.append(p);masks.append(m);depths.append(d)
     candidates=[i for i in range(min(60,n)) if len(clouds[i])>=40]
     if not candidates:raise ValueError('No supported initial object surface in the first 60 frames')
-    start=max(candidates,key=lambda i:len(clouds[i]));p=clouds[start];center=np.median(p,axis=0)
-    _,_,V=np.linalg.svd(p-center,full_matrices=False);axis=V[0];best=None
-    for sign in [-1,1]:
-        ez=axis*sign;ex=np.cross([0,0,1.],ez)
-        if np.linalg.norm(ex)<1e-5:ex=np.cross([0,1.,0],ez)
-        ex/=np.linalg.norm(ex);base=np.column_stack((ex,np.cross(ez,ex),ez))
-        for roll in np.linspace(0,2*np.pi,12,endpoint=False):
-            T=np.eye(4);T[:3,:3]=base@Rotation.from_rotvec([0,0,roll]).as_matrix();T[:3,3]=center-T[:3,:3]@model.center
-            fit=icp(model,p,T,iterations=30,max_distance=(.07,.015))
-            dist,_=model.tree.query((p-fit.pose[:3,3])@fit.pose[:3,:3]);cost=float(np.median(dist))
-            if best is None or cost<best[0]:best=(cost,fit.pose)
+    start=max(candidates,key=lambda i:len(clouds[i]))
     pose=np.full((n,4,4),np.nan);valid=np.zeros(n,bool);rms=np.full(n,np.nan);support=np.zeros(n);carried=np.full(n,'',dtype='U5')
-    first_fit=mask_constrained_fit(model,clouds[start],best[1],masks[start],depths[start],K)
+    reacquired=np.zeros(n,bool);silhouette=np.full(n,np.nan)
+    first_fit=initialize_pose(model,clouds[start],masks[start],depths[start],K)
     initial=C[start]@first_fit.pose;hands={s:ref[f'T_world_wrist_{s}'] for s in ('left','right') if f'T_world_wrist_{s}' in ref}
     if hands:np.testing.assert_array_equal(ref['frame'],frames)
     def pass_frames(indices):
-        previous=None;current=initial.copy()
+        previous=None;current=initial.copy();lost=0
         for i in indices:
             pred=current.copy()
             # Reliable visible geometry tracks motion directly. Wrist propagation
@@ -103,18 +125,29 @@ def run(session,source,sync_path,mesh_path,output,object_name='pipette_0',refere
                 shift=np.linalg.norm(fit.pose[:3,3]-camera_pose[:3,3]);angle=Rotation.from_matrix(fit.pose[:3,:3]@camera_pose[:3,:3].T).magnitude()
                 # Reject large frame-to-frame corrections; unsupported intervals
                 # remain explicit tracker-carried predictions, not observations.
-                ok=fit.inliers>=20 and fit.rms<.008 and fraction>.4 and shift<.05 and angle<np.deg2rad(35)
+                image_error=silhouette_error(model,fit.pose,masks[i],depths[i],K)
+                ok=fit.inliers>=20 and fit.rms<.008 and fraction>.4 and image_error<.006 and shift<.05 and angle<np.deg2rad(35)
+                if not ok and lost>=10 and lost%10==0 and len(p)>=60:
+                    recovery=initialize_pose(model,p,masks[i],depths[i],K)
+                    dist,_=model.tree.query((p-recovery.pose[:3,3])@recovery.pose[:3,:3]);recovery_fraction=float(np.mean(dist<.012))
+                    recovery_image=silhouette_error(model,recovery.pose,masks[i],depths[i],K)
+                    if recovery.inliers>=40 and recovery.rms<.006 and recovery_fraction>.6 and recovery_image<.004:
+                        fit=recovery;fraction=recovery_fraction;image_error=recovery_image;ok=True;reacquired[i]=True
+                silhouette[i]=image_error
                 rms[i]=fit.rms;support[i]=fraction
                 if ok:pred=C[i]@fit.pose;valid[i]=True
+            lost=0 if valid[i] else lost+1
             pose[i]=pred;current=pred;previous=i
             if i%200==0:print('Object tracking',i,'/',n,flush=True)
     pass_frames(range(start,n));pass_frames(range(start-1,-1,-1))
     np.savez_compressed(output/'object_pose.npz',frame=frames,t_capture=z['t_capture'][ix],T_world_object=pose,T_camera_object=np.linalg.inv(C)@pose,
         depth_fit_valid=valid,confidence=np.zeros(n,np.uint8),depth_rms_m=rms,depth_inlier_fraction=support,carried_by=carried,
+        reacquired=reacquired,visible_silhouette_error_m=silhouette,
         rotation_observed=np.zeros(n,bool),review_required=np.ones(n,bool))
     report=dict(object=object_name,frames=n,mesh=str(mesh_path),mesh_sha256=digest(mesh_path),mesh_extents_m=mesh.extents.tolist(),
         init_frame=int(frames[start]),depth_supported_frames=int(valid.sum()),median_supported_depth_rms_mm=float(np.median(rms[valid])*1000) if valid.any() else None,
-        method='Known metric mesh; segmented stereo point-to-plane and visible silhouette alignment; fitted hand motion predicts only with sparse depth; large corrections rejected.',
+        reacquired_source_frames=frames[reacquired].tolist(),
+        method='Known metric mesh; multiple PCA/roll initializations ranked by depth and visible silhouette; segmented point-to-plane/silhouette alignment; hand motion predicts with sparse depth. After ten unsupported frames, periodic mask/depth reacquisition may replace a stale pose; reacquired frames are explicitly flagged.',
         quality='Experimental geometric fit. Depth acceptance is not full-pose confidence. Axial roll has not been independently validated; confidence stays zero and all frames require review.',
         units='metres, recording world; T_A_B maps B-local column vectors to A')
     (output/'report.json').write_text(json.dumps(report,indent=2)+'\n')
